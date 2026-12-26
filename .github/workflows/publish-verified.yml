@@ -1,0 +1,63 @@
+name: Publish v0.2.4
+on:
+  push:
+    branches: ['release/v0.2.4']
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    if: github.repository == 'MingoYung/dsh-session-concurrency' && github.event.deleted == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: d9998f0c7d47673d96932f0acd82606033969fa9
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.16.0'
+      - name: Build the tested commit
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org --replace-registry-host=always
+          npm run build
+          npm pack --ignore-scripts --silent
+      - name: Verify the complete package against the tested files
+        run: |
+          python3 - <<'PY'
+          import hashlib, tarfile
+          expected = {
+            "package/LICENSE": "34d46755144c0e323ba0cd48dd8a8d97333668551e861bee7a21c92c9d7cc2c0",
+            "package/lib/client.js": "4d70ed75edad07d1c543953c46e72481e7af2dcea47d571e96095b4c375c2333",
+            "package/index.js": "bc3944b6ece10c25e0f556d71a610966a12c571b44912038d991a50c7491d886",
+            "package/remote.js": "d709e7d415961b9969a7f4e6dbc599e5cada79ce36a0673a938a9cc4b1544ecb",
+            "package/runtime.js": "dcdd337e74746674677a6e8326fced19afd4910e0d1fed7b75fec5c773fbadf2",
+            "package/scheduler.js": "7ad8170b7af8e8396f180b0fe480b84579a6961b1bcfda7091ccb70378899478",
+            "package/package.json": "ac35b3e5d98c9b683cd0eb91810b577dc95a5e74dd8363f3492f22a13329ffc3",
+            "package/README.md": "80f6514e70164165f103e864d8765501493c4ab669f22bbea5f2bacc58d4ccf5",
+            "package/THIRD_PARTY_NOTICES.md": "adf2ecd68a0dfd0ce4eda523c28d54d60635d56ee66220c374de203ccb23787f",
+            "package/docs/preview.png": "d87ea24e6e033b58d820eb03476753ef11597a4d14ae21430cf59250831711c9",
+            "package/cordis.patch.yml": "b00aeb4ab35fb6a21d3ac827e8e1636354cc37cc838e472c904524ab17abbdc3"
+          }
+          actual = {}
+          with tarfile.open('local-session-concurrency-0.2.4.tgz', 'r:gz') as package:
+              for f in package:
+                  if not f.isfile() or f.name in actual:
+                      raise SystemExit('Unexpected entry: ' + f.name)
+                  actual[f.name] = hashlib.sha256(package.extractfile(f).read()).hexdigest()
+          if actual != expected:
+              raise SystemExit('Unexpected files or contents: ' + str(sorted(set(actual.items()) ^ set(expected.items()))))
+          print('Validated all', len(actual), 'files')
+          PY
+          cat > "$RUNNER_TEMP/notes.md" <<'RELEASE'
+          适配 DSH NEXT 2.0.29-next（DSH 0.3.0-rc.3）及 Cordis 4.2.1。兼容新版根上下文与原生子任务调度，修正单路并发下的排队及已运行子任务跟踪，跳过维护任务。
+          RELEASE
+          echo >> "$RUNNER_TEMP/notes.md"
+          echo "SHA-256 · $(sha256sum local-session-concurrency-0.2.4.tgz | cut -d' ' -f1)" >> "$RUNNER_TEMP/notes.md"
+      - name: Publish v0.2.4 from the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v0.2.4 local-session-concurrency-0.2.4.tgz --repo MingoYung/dsh-session-concurrency --target d9998f0c7d47673d96932f0acd82606033969fa9 --title '会话并发控制 v0.2.4' --notes-file "$RUNNER_TEMP/notes.md"

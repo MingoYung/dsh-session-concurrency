@@ -14,7 +14,8 @@ async function remoteFixture({ policy = async () => 'DONE' } = {}) {
   const fixture = await createFixture({ name: 'remote', policy });
   const host = fixture.ctx;
   await host.plugin(RemoteAccess);
-  await host.plugin({ name: 'test-native-host-connection', apply(c) {
+  if (hostConnection.ConnectionAuthentication) await host.plugin(hostConnection.ConnectionAuthentication);
+  await host.plugin({ name: 'test-native-host-connection', inject: hostConnection.ConnectionAuthentication ? ['connection.authentication'] : [], apply(c) {
     // No network listener or browser login is created. Actual Connection fetch
     // framing and actual Peer lifetimes remain under test.
     new hostConnection.HostConnectionService(c, ['localhost'], {});
@@ -135,9 +136,9 @@ test('native Remote rejects a child session address instead of changing its pare
   }) : 'DONE' });
   t.after(async () => { releaseChild?.(); await fixture.close(); });
   const root = await fixture.createRoot('remote-root-policy', 2);
-  const activation = await fixture.ctx.subagents.startActivation({
+  const activation = await fixture.startActivation({
     provider: 'spawn', label: 'live-child', delivery: 'caller', signal: new AbortController().signal,
-    request: { parent: root, cwd: fixture.home, prompt: [{ type: 'text', text: 'Remain live for the resource test.' }] },
+    parent: root, cwd: fixture.home, prompt: [{ type: 'text', text: 'Remain live for the resource test.' }],
   });
   assert.ok(fixture.ctx.agents.get(activation.childId), 'Child must be a live native Agent.');
   await assert.rejects(fixture.ctx.sessionConcurrency.get({ sessionId: activation.childId }));

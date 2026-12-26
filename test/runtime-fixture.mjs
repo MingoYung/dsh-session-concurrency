@@ -25,7 +25,11 @@ const { version: toolsVersion } = JSON.parse(await readFile(
 const [toolsMajor, toolsMinor, toolsPatch] = toolsVersion.split(/[.-]/).slice(0, 3).map(Number);
 if (![toolsMajor, toolsMinor, toolsPatch].every(Number.isInteger)) throw new Error(`Invalid dsh-tools version: ${toolsVersion}`);
 const usesSeparateExecutor = toolsMajor > 0 || toolsMinor > 2 || (toolsMinor === 2 && toolsPatch >= 2);
-const nativeExecutor = usesSeparateExecutor ? await import('@deepseek-ai/dsh-tool-executor-native') : null;
+export const usesRegistry = toolsMajor > 0 || toolsMinor >= 3;
+const nativeExecutor = usesRegistry ? await import('@deepseek-ai/dsh-tool-registry-native')
+  : usesSeparateExecutor ? await import('@deepseek-ai/dsh-tool-executor-native') : null;
+const sessionStore = usesRegistry ? await import('@deepseek-ai/dsh-session-store') : session;
+const sessionData = usesRegistry ? await import('@deepseek-ai/dsh-session-data-persisted') : null;
 
 export function texts(messages) {
   return messages.flatMap(message => message.content ?? []).filter(block => block.type === 'text').map(block => block.text).join('\n');
@@ -84,7 +88,8 @@ export async function createFixture({ policy, name = 'case', limit = 1, installP
   }
 
   await ctx.plugin(typert.default);
-  await ctx.plugin(session.default);
+  await ctx.plugin(sessionStore.default);
+  if (sessionData) await ctx.plugin(sessionData.default);
   await ctx.plugin(projection.default);
   await ctx.plugin(prompt.default, { includeHarnessIdentity: false, includeRuntimeContext: false });
   await ctx.plugin(tools.default, usesSeparateExecutor ? {} : { mode: 'native' });
@@ -122,7 +127,9 @@ export async function createFixture({ policy, name = 'case', limit = 1, installP
     for (let attempt = 0; attempt < 30; attempt++) {
       await agent.whenIdle();
       const before = agent.session.seq;
-      const children = await ctx.subagents.waitForChildren(agent);
+      const children = typeof ctx.subagents.waitForTreeWork === 'function'
+        ? await ctx.subagents.waitForTreeWork(agent)
+        : await ctx.subagents.waitForChildren(agent);
       await agent.whenIdle();
       if (!children && before === agent.session.seq) return;
     }
@@ -130,13 +137,19 @@ export async function createFixture({ policy, name = 'case', limit = 1, installP
   }
 
   async function close() {
-    for (const agent of ctx.agents.roots()) agent.cancel({ kind: 'user' });
+    for (const { agent } of handles) agent.cancel({ kind: 'user' });
     for (const handle of handles.reverse()) await handle.dispose();
     await pluginFiber?.dispose();
     await ctx.fiber.dispose();
   }
 
-  return { ctx, home, trace, calls, peaks, active, maximum: () => maximum, createRoot, settle, close, record, installConcurrencyPlugin,
+  function startActivation({ provider, label, delivery, signal, ...request }) {
+    return ctx.subagents.startActivation(typeof ctx.subagents.waitForTreeWork === 'function'
+      ? { provider, label, delivery, signal, ...request }
+      : { provider, label, delivery, signal, request });
+  }
+
+  return { ctx, home, trace, calls, peaks, active, maximum: () => maximum, createRoot, settle, close, record, installConcurrencyPlugin, startActivation,
     async reloadPlugin() {
       if (!pluginFiber) throw new Error('Fixture was not created with the plugin.');
       await pluginFiber.dispose();

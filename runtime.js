@@ -1,5 +1,7 @@
+import { Context } from '@deepseek-ai/cordis';
+
 /**
- * DSH 0.2.1-rc.4 / 0.2.2-rc.1 compatibility adapter. Lifecycle events remain the primary
+ * DSH 0.2 / 0.3 adapter. Lifecycle events remain the primary
  * contract. The guarded read-only manager snapshot and its exact activation
  * promises allow adoption after reload and recovery of a missed terminal event.
  * No model calls, interrupts, fabricated results or parent inbox writes.
@@ -28,20 +30,30 @@ export class ActivationMonitor {
   }
 
   track(activation, runId) {
-    if (this.closed) return false;
+    if (this.closed || activation.maintenance === true) return false;
     if (this.tracked.has(activation)) return true;
-    const { childId: id, parent, result } = activation;
-    if (typeof id !== 'string' || typeof parent?.id !== 'string'
-      || typeof result?.promise?.then !== 'function') return false;
-    this.registerAgent(parent);
-    this.registerAgent(activation.handle?.agent);
+    const { childId: id, parent, ancestors, root, result } = activation;
+    if (typeof id !== 'string' || !id || typeof result?.promise?.then !== 'function') return false;
+    let parentId;
+    if (Array.isArray(ancestors)) {
+      // rc.3 retains creator ids even when an intermediate creator is cold.
+      if (!ancestors.length || ancestors[0] !== root?.id
+        || ancestors.some(ancestor => typeof ancestor !== 'string' || !ancestor)
+        || new Set([...ancestors, id]).size !== ancestors.length + 1) return false;
+      parentId = ancestors.at(-1);
+    } else {
+      if (typeof parent?.id !== 'string') return false;
+      parentId = parent.id;
+      this.registerAgent(parent);
+      this.registerAgent(activation.handle?.agent);
+    }
     // A fallback lifecycle registration may precede the manager becoming
     // available. Adopt that entry rather than double-count the same epoch.
-    runId ??= [...this.scheduler.runs].find(([, run]) => run.id === id)?.[0]
+    runId ??= activation.runId ?? [...this.scheduler.runs].find(([, run]) => run.id === id)?.[0]
       ?? `adopted:${++this.sequence}:${id}`;
     const record = { runId, activation };
     this.tracked.set(activation, record);
-    this.scheduler.runStarted({ runId, id, parentId: parent.id });
+    this.scheduler.runStarted({ runId, id, parentId, ancestors });
     const finish = () => {
       if (this.closed) return;
       this.scheduler.runEnded(record.runId);
@@ -55,16 +67,28 @@ export class ActivationMonitor {
 
   reconcile() {
     if (this.closed) return;
-    for (const activation of this.residents()?.values() ?? []) this.track(activation);
+    const ancestorsWithResidentChildren = new Set();
+    for (const activation of this.residents()?.values() ?? []) {
+      if (activation.maintenance === true) continue;
+      this.track(activation);
+      if (Array.isArray(activation.ancestors)) {
+        for (const ancestor of activation.ancestors) ancestorsWithResidentChildren.add(ancestor);
+      }
+    }
     for (const { runId, activation } of this.tracked.values()) {
       const agent = activation.handle?.agent;
       const inbox = agent?.inbox;
+      const currentShape = Array.isArray(activation.ancestors);
+      const accepted = currentShape ? activation.accepted : activation.announced;
+      const hasNoChildren = currentShape
+        ? !ancestorsWithResidentChildren.has(activation.childId)
+        : activation.ownedChildren?.size === 0;
       // An interrupted continuable child can retain an explicitly parked inbox.
       // It needs a later waking message; do not restart it or wait forever for
       // it. A normal idle child flushing its final result is NOT parked.
-      const parked = activation.kind === 'local' && activation.announced === true
+      const parked = activation.kind === 'local' && accepted === true
         && activation.closing === undefined && activation.failureAt === undefined
-        && agent?.status === 'idle' && activation.ownedChildren?.size === 0
+        && agent?.status === 'idle' && hasNoChildren
         && ((inbox?.nextTurn?.length ?? 0) + (inbox?.nextStep?.length ?? 0) > 0);
       this.scheduler.setParked(runId, parked);
     }
@@ -77,8 +101,10 @@ export class ActivationMonitor {
 export function streamLedger(ctx) {
   const key = Symbol.for('@local/session-concurrency/host-stream-ledgers/v1');
   const ledgers = globalThis[key] ??= new WeakMap();
-  let ledger = ledgers.get(ctx.root);
-  if (!ledger) ledgers.set(ctx.root, ledger = { active: new Map(), listeners: new Set() });
+  // Cordis 4.2 moved the application root off the service namespace.
+  const root = typeof Context.root === 'symbol' ? ctx[Context.root] : ctx.root;
+  let ledger = ledgers.get(root);
+  if (!ledger) ledgers.set(root, ledger = { active: new Map(), listeners: new Set() });
   return ledger;
 }
 

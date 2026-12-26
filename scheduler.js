@@ -4,7 +4,6 @@ export class SessionConcurrencyScheduler {
     this.limits = new Map(entries);
     this.parents = new Map();
     this.runs = new Map();
-    this.children = new Map();
     this.ledger = ledger;
     this.active = ledger.active;
     this.changed = () => this.pump();
@@ -47,26 +46,23 @@ export class SessionConcurrencyScheduler {
     return this.snapshot(id);
   }
 
-  runStarted({ runId, id, parentId }) {
-    if (!runId || !id || !parentId || this.runs.has(runId)) return;
+  runStarted({ runId, id, parentId, ancestors }) {
+    if (!runId || !id || !parentId) return;
+    if (!ancestors && this.runs.has(runId)) return;
     // Publish the parent link and activation atomically before pumping. A
     // request must not slip through between discovering a child and gating it.
+    if (ancestors) {
+      for (let index = 0; index < ancestors.length; index++) {
+        this.parents.set(ancestors[index], index === 0 ? null : ancestors[index - 1]);
+      }
+    }
     this.parents.set(id, parentId);
-    this.runs.set(runId, { id, parentId, parked: false });
-    let runs = this.children.get(parentId);
-    if (!runs) this.children.set(parentId, runs = new Set());
-    runs.add(runId);
+    if (!this.runs.has(runId)) this.runs.set(runId, { id, parked: false });
     this.pump();
   }
 
   runEnded(runId) {
-    const run = this.runs.get(runId);
-    if (!run) return;
-    this.runs.delete(runId);
-    const runs = this.children.get(run.parentId);
-    runs?.delete(runId);
-    if (runs?.size === 0) this.children.delete(run.parentId);
-    this.pump();
+    if (this.runs.delete(runId)) this.pump();
   }
 
   setParked(runId, parked) {
@@ -76,10 +72,16 @@ export class SessionConcurrencyScheduler {
     this.pump();
   }
 
-  firstChild(id) {
-    for (const runId of this.children.get(id) ?? []) {
-      const run = this.runs.get(runId);
-      if (run && !run.parked) return run;
+  firstChildBranch(id) {
+    // Descendants can resume in rc.3 while a creator in their ancestry
+    // remains cold. The first live run owns that whole branch.
+    for (const run of this.runs.values()) {
+      if (run.parked) continue;
+      const seen = new Set();
+      for (let child = run.id, parent; (parent = this.parents.get(child)) && !seen.has(child); child = parent) {
+        if (parent === id) return child;
+        seen.add(child);
+      }
     }
   }
 
@@ -91,10 +93,10 @@ export class SessionConcurrencyScheduler {
     // delegation never waits for a permit held by its own ancestor.
     for (let child = id, parent; (parent = this.parents.get(child)) && !seen.has(child); child = parent) {
       seen.add(child);
-      const first = this.firstChild(parent);
-      if (first && first.id !== child) return 'sibling';
+      const first = this.firstChildBranch(parent);
+      if (first && first !== child) return 'sibling';
     }
-    return this.firstChild(id) ? 'children' : null;
+    return this.firstChildBranch(id) ? 'children' : null;
   }
 
   blocked(id) { return this.blockReason(id) !== null; }
@@ -196,9 +198,9 @@ export class SessionConcurrencyScheduler {
     let serialAgentId = null;
     if (this.limitOf(id) === 1) {
       const seen = new Set();
-      for (let child = this.firstChild(rootSessionId); child && !seen.has(child.id); child = this.firstChild(child.id)) {
-        seen.add(child.id);
-        serialAgentId = child.id;
+      for (let child = this.firstChildBranch(rootSessionId); child && !seen.has(child); child = this.firstChildBranch(child)) {
+        seen.add(child);
+        serialAgentId = child;
       }
     }
     return {

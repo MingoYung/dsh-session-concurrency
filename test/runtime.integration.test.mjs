@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
-import { bounded, childCall, createFixture } from './runtime-fixture.mjs';
+import { bounded, childCall, createFixture, usesRegistry } from './runtime-fixture.mjs';
 
 test('actual DSH runtime: one permit serializes children and resumes parent with all results', { timeout: 20000 }, async t => {
   const fixture = await createFixture({ name: 'serial', policy: async (request, { delay }) => {
@@ -98,9 +98,9 @@ test('actual DSH runtime: cancelling a queued child frees it without sending a m
   const root = await fixture.createRoot('root-cancellation');
   // Internal workflows can create activations without the native tool's new
   // dispatch queue. They must still be queued and cancellable before inference.
-  for (const label of ['slow', 'queued']) await fixture.ctx.subagents.startActivation({
+  for (const label of ['slow', 'queued']) await fixture.startActivation({
     provider: 'spawn', label, delivery: 'parent', signal: new AbortController().signal,
-    request: { parent: root, maxDepth: 5, prompt: [{ type: 'text', text: label }] },
+    parent: root, maxDepth: 5, prompt: [{ type: 'text', text: label }],
   });
   root.followup({ content: [{ type: 'text', text: 'Collect the two child results.' }], source: { kind: 'user' } });
   await bounded((async () => {
@@ -113,8 +113,22 @@ test('actual DSH runtime: cancelling a queued child frees it without sending a m
   fixture.ctx.subagents.interrupt(queuedId, { kind: 'ancestor', agent: root });
   await bounded(fixture.settle(root), 'queued child cancellation');
   assert.ok(!fixture.trace.some(event => event.type === 'model/start' && event.id === queuedId), 'Cancelled queue entry must never reach the adapter.');
-  assert.equal(fixture.trace.filter(event => event.type === 'subagent/end').length, 2);
   const state = await fixture.ctx.sessionConcurrency.get({ sessionId: root.id });
+  const ended = fixture.trace.filter(event => event.type === 'subagent/end').map(event => event.id);
+  if (usesRegistry) {
+    // DSH 0.3 restores unconsumed input on interruption. The queued child is
+    // parked, not finished: it cannot own a permit or auto-resume.
+    assert.deepEqual(ended, childIds.filter(id => id !== queuedId));
+    const child = fixture.ctx.agents.get(queuedId);
+    assert.equal(child.status, 'idle');
+    assert.equal(child.inbox.nextTurn.length + child.inbox.nextStep.length, 1);
+    assert.equal(state.parkedChildren, 1);
+    assert.equal(state.trackedChildren, 1);
+    assert.equal(state.serialAgentId, null);
+    assert.ok(fixture.trace.some(event => event.type === 'model/end' && event.id === root.id));
+  } else {
+    assert.equal(ended.length, 2);
+  }
   assert.deepEqual({ active: state.active, queued: state.queued, waiting: state.waiting }, { active: 0, queued: 0, waiting: 0 });
 });
 

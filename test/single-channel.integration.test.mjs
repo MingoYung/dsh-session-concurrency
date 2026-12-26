@@ -8,9 +8,9 @@ const until = (condition, label) => bounded((async () => {
   while (!(await condition())) await delay(2);
 })(), label);
 const prompt = (agent, text) => agent.followup({ content: [{ type: 'text', text }], source: { kind: 'user' } });
-const start = (fixture, parent, label, delivery = 'caller') => fixture.ctx.subagents.startActivation({
+const start = (fixture, parent, label, delivery = 'caller') => fixture.startActivation({
   provider: 'spawn', label, delivery, signal: new AbortController().signal,
-  request: { parent, maxDepth: 5, prompt: [{ type: 'text', text: label }] },
+  parent, maxDepth: 5, prompt: [{ type: 'text', text: label }],
 });
 
 async function registerTool(fixture, name, execute) {
@@ -32,9 +32,9 @@ test('single channel: failed dispatch creates no phantom child and does not stra
   } });
   t.after(() => fixture.close());
   const root = await fixture.createRoot('dispatch-failure');
-  await assert.rejects(fixture.ctx.subagents.startActivation({
+  await assert.rejects(fixture.startActivation({
     provider: 'missing-provider', label: 'not-started', delivery: 'caller', signal: new AbortController().signal,
-    request: { parent: root, maxDepth: 5, prompt: [{ type: 'text', text: 'invalid provider' }] },
+    parent: root, maxDepth: 5, prompt: [{ type: 'text', text: 'invalid provider' }],
   }));
   assert.equal((await fixture.ctx.sessionConcurrency.get({ sessionId: root.id })).trackedChildren, 0);
   prompt(root, 'Recover from invalid dispatch.');
@@ -172,8 +172,17 @@ test('single channel: a lost lifecycle end is recovered from the exact native re
   t.after(async () => { release(); await fixture.close(); });
   const root = await fixture.createRoot('missed-end');
   const receipt = await start(fixture, root, 'child', 'parent');
-  const activation = fixture.ctx.subagents.manager.resident.get(receipt.childId);
-  activation.observer.settle = () => fixture.record('test/dropped-end');
+  const manager = fixture.ctx.subagents.manager;
+  const activation = manager.resident.get(receipt.childId);
+  if (activation.observer) {
+    activation.observer.settle = () => fixture.record('test/dropped-end');
+  } else {
+    const emitOriginal = manager.host.emitLifecycle;
+    manager.host.emitLifecycle = function (name, info, ...args) {
+      if (name === 'subagent/end' && info.runId === activation.runId) return fixture.record('test/dropped-end');
+      return emitOriginal.call(this, name, info, ...args);
+    };
+  }
   prompt(root, 'Collect the result.');
   await delay(20);
   assert.equal(fixture.calls.get(root.id) ?? 0, 0);

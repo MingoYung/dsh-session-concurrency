@@ -17,7 +17,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest]
-        runtime: [0.2.1-rc.4, 0.2.2-rc.1]
+        runtime: [0.2.1-rc.4, 0.2.2-rc.1, 0.2.2-rc.3, 0.2.2-rc.5, 0.3.0-rc.3]
     steps:
       - uses: actions/checkout@v7
         with:
